@@ -8,11 +8,7 @@ export interface GroqChatMessage {
   content: string;
 }
 
-const LEAKAGE_PATTERNS = [
-  /<think>[\s\S]*?<\/think>/gi,
-  /<\/?think>/gi,
-  /```json[\s\S]*?```/gi,
-  /```[\s\S]*?```/gi,
+const REAL_LEAKAGE_PATTERNS = [
   /the user has confirmed/i,
   /discovery status is/i,
   /according to the (strict )?conversational rules/i,
@@ -23,8 +19,7 @@ const LEAKAGE_PATTERNS = [
   /final output generation/i,
   /system prompt/i,
   /accumulated case context/i,
-  /instructions for assistant/i,
-  /readiness score/i
+  /instructions for assistant/i
 ];
 
 /**
@@ -35,11 +30,14 @@ export function sanitizeLLMResponse(rawText: string): string {
 
   let text = rawText.trim();
 
-  // Strip model reasoning blocks (<think>...</think> / <|thinking|>). Reasoning
-  // is not user-facing and is NOT prompt leakage; a model that reasons and then
-  // answers should still be accepted.
+  // Strip model reasoning blocks (<think>...</think> / <|thinking|>).
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, ' ');
   text = text.replace(/<\|?thinking\|?>[\s\S]*?<\/\|?thinking\|?>/gi, ' ');
+
+  // Strip markdown code fences if present
+  if (text.includes('```')) {
+    text = text.replace(/```(?:json)?\s*([\s\S]*?)\s*```/gi, '$1').trim();
+  }
 
   // Try parsing JSON if structured JSON output was returned
   if (text.startsWith('{') && text.endsWith('}')) {
@@ -54,7 +52,7 @@ export function sanitizeLLMResponse(rawText: string): string {
   }
 
   // Check for leakage patterns
-  for (const pattern of LEAKAGE_PATTERNS) {
+  for (const pattern of REAL_LEAKAGE_PATTERNS) {
     if (pattern.test(text)) {
       logger.warn(`Prompt leakage detected in LLM response matching pattern: ${pattern}. Discarding response.`);
       throw new Error('Prompt leakage detected in LLM output.');
@@ -67,9 +65,33 @@ export function sanitizeLLMResponse(rawText: string): string {
   return text;
 }
 
-const FALLBACK_MODEL = 'groq/compound-mini';
+const DEFAULT_MODEL = 'qwen/qwen3.8-27b';
+const FALLBACK_MODEL = 'openai/gpt-oss-120b';
 
-async function completions(model: string, messages: GroqChatMessage[], apiKey: string, temperature: number): Promise<string> {
+function stripThinkingAndFences(rawText: string): string {
+  return rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<\|?thinking\|?>[\s\S]*?<\/\|?thinking\|?>/gi, ' ')
+    .replace(/```(?:json)?/gi, '')
+    .replace(/```/g, '')
+    .trim();
+}
+
+function parseJsonObjectFromText(rawText: string): any | null {
+  const cleanJson = stripThinkingAndFences(rawText);
+  const start = cleanJson.indexOf('{');
+  const end = cleanJson.lastIndexOf('}');
+  if (start === -1 || end < start) return null;
+  return JSON.parse(cleanJson.slice(start, end + 1));
+}
+
+async function completions(
+  model: string,
+  messages: GroqChatMessage[],
+  apiKey: string,
+  temperature: number,
+  maxTokens: number
+): Promise<string> {
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -80,7 +102,8 @@ async function completions(model: string, messages: GroqChatMessage[], apiKey: s
       model,
       messages,
       temperature,
-      max_tokens: 512
+      max_tokens: maxTokens,
+      response_format: { type: 'json_object' }
     })
   });
 
@@ -91,18 +114,16 @@ async function completions(model: string, messages: GroqChatMessage[], apiKey: s
 
   const data = await res.json();
   const rawContent = data.choices?.[0]?.message?.content || '';
-  // Sanitize/validate BEFORE returning so a discarded reply (e.g. a reasoning
-  // model that spent its token budget on <thinking> and never produced the
-  // JSON reply) triggers the fallback model instead of permanently failing.
   return sanitizeLLMResponse(rawContent);
 }
 
 export async function callGroqAPI(
   messages: GroqChatMessage[],
-  temperature = 0.1
+  temperature = 0.1,
+  maxTokens = 900
 ): Promise<string> {
   const apiKey = process.env.GROQ_API_KEY;
-  const model = process.env.GROQ_MODEL || 'groq/compound-mini';
+  const model = process.env.GROQ_MODEL || DEFAULT_MODEL;
 
   if (!apiKey) {
     logger.warn('GROQ_API_KEY not configured in server environment');
@@ -121,14 +142,18 @@ export async function callGroqAPI(
   ];
 
   try {
-    return await completions(model, jsonMessages, apiKey, temperature);
+    return await completions(model, jsonMessages, apiKey, temperature, maxTokens);
   } catch (err: any) {
+    if (model === FALLBACK_MODEL) {
+      logger.error(`Groq API call error (${model}): ${err.message}`);
+      throw new Error(`Failed to retrieve clean response from Groq API: ${err.message}`);
+    }
     logger.warn(`Groq primary model ${model} failed (${err.message}), trying fallback ${FALLBACK_MODEL}`);
   }
 
   try {
-    const fallbackReply = await completions(FALLBACK_MODEL, jsonMessages, apiKey, temperature);
-    logger.info('Groq response received successfully via fallback model groq/compound-mini');
+    const fallbackReply = await completions(FALLBACK_MODEL, jsonMessages, apiKey, temperature, Math.max(maxTokens, 1536));
+    logger.info(`Groq response received successfully via fallback model ${FALLBACK_MODEL}`);
     return fallbackReply;
   } catch (err: any) {
     logger.error(`Groq API call error: ${err.message}`);
@@ -146,10 +171,10 @@ export async function callGroqAPI(
 export async function callGroqStructuredJSON(
   prompt: string,
   temperature = 0.0,
-  maxTokens = 768
+  maxTokens = 1536
 ): Promise<any | null> {
   const apiKey = process.env.GROQ_API_KEY;
-  const model = process.env.GROQ_MODEL || 'groq/compound-mini';
+  const model = process.env.GROQ_MODEL || DEFAULT_MODEL;
 
   if (!apiKey) {
     logger.warn('GROQ_API_KEY not configured. Skipping structured extraction.');
@@ -170,7 +195,8 @@ export async function callGroqStructuredJSON(
           { role: 'user', content: prompt }
         ],
         temperature,
-        max_tokens: maxTokens
+        max_tokens: maxTokens,
+        response_format: { type: 'json_object' }
       })
     });
 
@@ -181,20 +207,17 @@ export async function callGroqStructuredJSON(
     }
 
     const data = await res.json();
+    const finishReason = data.choices?.[0]?.finish_reason;
     const rawText: string = data.choices?.[0]?.message?.content || '';
-    const cleanJson = rawText
-      .replace(/ thinking[\s\S]*?<\/think>/gi, ' ')
-      .replace(/<\|?thinking\|?>[\s\S]*?<\/\|?thinking\|?>/gi, ' ')
-      .replace(/```json/g, '')
-      .replace(/```/g, '')
-      .trim();
-    const start = cleanJson.indexOf('{');
-    const end = cleanJson.lastIndexOf('}');
-    if (start === -1 || end < start) {
+    if (finishReason === 'length') {
+      logger.warn(`Groq structured extraction truncated (${m}) at max_tokens=${maxTokens}`);
+    }
+    const parsed = parseJsonObjectFromText(rawText);
+    if (!parsed) {
       logger.warn('Groq structured extraction returned non-JSON content');
       return null;
     }
-    return JSON.parse(cleanJson.slice(start, end + 1));
+    return parsed;
   };
 
   try {
@@ -204,11 +227,13 @@ export async function callGroqStructuredJSON(
     logger.warn(`Groq primary model structured extraction failed: ${err.message}`);
   }
 
-  try {
-    const parsed = await attempt('groq/compound-mini');
-    if (parsed) return parsed;
-  } catch (err: any) {
-    logger.warn(`Groq fallback model structured extraction failed: ${err.message}`);
+  if (model !== FALLBACK_MODEL) {
+    try {
+      const parsed = await attempt(FALLBACK_MODEL);
+      if (parsed) return parsed;
+    } catch (err: any) {
+      logger.warn(`Groq fallback model structured extraction failed: ${err.message}`);
+    }
   }
 
   return null;
@@ -225,7 +250,7 @@ export async function analyzeDocumentWithGroqLLM(
   sampleText?: string
 ): Promise<any | null> {
   const apiKey = process.env.GROQ_API_KEY;
-  const model = process.env.GROQ_MODEL || 'groq/compound-mini';
+  const model = process.env.GROQ_MODEL || DEFAULT_MODEL;
 
   if (!apiKey) {
     logger.warn('GROQ_API_KEY not configured. Falling back to deterministic document classification.');
@@ -273,7 +298,7 @@ RULES:
 2. If the document is an interview handbook, resume, random cheat sheet, or unrelated code/book, set isCaseRelevant=false and documentType="Unrelated Document".
 3. Only extract real legal facts if isCaseRelevant is true.`;
 
-  try {
+  const attempt = async (m: string) => {
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -281,32 +306,50 @@ RULES:
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model,
+        model: m,
         messages: [
           { role: 'system', content: 'You extract structured JSON for document intelligence. Output ONLY pure valid JSON.' },
           { role: 'user', content: prompt }
         ],
         temperature: 0.0,
-        max_tokens: 768
+        max_tokens: 1536,
+        response_format: { type: 'json_object' }
       })
     });
 
-    if (res.ok) {
-      const data = await res.json();
-      const rawText = data.choices?.[0]?.message?.content || '';
-      const cleanJson = rawText
-        .replace(/ thinking[\s\S]*?<\/think>/gi, ' ')
-        .replace(/<\|?thinking\|?>[\s\S]*?<\/\|?thinking\|?>/gi, ' ')
-        .replace(/```json/g, '')
-        .replace(/```/g, '')
-        .trim();
-      const parsed = JSON.parse(cleanJson);
-      logger.info(`Groq document intelligence extraction succeeded for ${filename}`);
-      return parsed;
+    if (!res.ok) {
+      const errText = await res.text();
+      logger.warn(`Groq document analysis failed (${m}): ${res.status} ${errText}`);
+      return null;
     }
+
+    const data = await res.json();
+    const rawText = data.choices?.[0]?.message?.content || '';
+    const parsed = parseJsonObjectFromText(rawText);
+    if (!parsed) {
+      logger.warn(`Groq document analysis returned non-JSON content for ${filename}`);
+      return null;
+    }
+    logger.info(`Groq document intelligence extraction succeeded for ${filename}`);
+    return parsed;
+  };
+
+  try {
+    const parsed = await attempt(model);
+    if (parsed) return parsed;
   } catch (err: any) {
-    logger.warn(`Groq document analysis call failed: ${err.message}. Falling back to deterministic engine.`);
+    logger.warn(`Groq document analysis call failed (${model}): ${err.message}.`);
   }
 
+  if (model !== FALLBACK_MODEL) {
+    try {
+      const parsed = await attempt(FALLBACK_MODEL);
+      if (parsed) return parsed;
+    } catch (err: any) {
+      logger.warn(`Groq document analysis fallback failed (${FALLBACK_MODEL}): ${err.message}.`);
+    }
+  }
+
+  logger.warn(`Falling back to deterministic document engine for ${filename}.`);
   return null;
 }

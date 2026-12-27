@@ -13,7 +13,7 @@ export function getHealth(req: Request, res: Response) {
 
 export function getAIHealth(req: Request, res: Response) {
   const apiKey = process.env.GROQ_API_KEY;
-  const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  const model = process.env.GROQ_MODEL || 'qwen/qwen3.8-27b';
 
   res.status(200).json({
     status: 'ok',

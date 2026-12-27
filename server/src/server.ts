@@ -108,7 +108,7 @@ if (process.env.VERCEL !== '1') {
       httpServer.listen(Number(PORT), '0.0.0.0', () => {
         logger.info(`NYAYAI Production-Ready Express Backend listening on 0.0.0.0:${PORT}`);
         logger.info(`Realtime Socket.IO server attached: ${io ? 'ready' : 'unavailable'}`);
-        logger.info(`Groq Model configured: ${process.env.GROQ_MODEL || 'qwen/qwen3.6-27b'}`);
+        logger.info(`Groq Model configured: ${process.env.GROQ_MODEL || 'qwen/qwen3.8-27b'}`);
         logger.info(`API Base URL: http://0.0.0.0:${PORT}/api/v1`);
       });
     })

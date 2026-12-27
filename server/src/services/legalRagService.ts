@@ -102,7 +102,7 @@ export class LegalRagService {
       model = 'fixture-legal-responder/v1';
       answer = fixtureResponder(question, retrieval.evidence);
     } else {
-      model = process.env.GROQ_MODEL || 'qwen/qwen3.6-27b';
+      model = process.env.GROQ_MODEL || 'qwen/qwen3.8-27b';
       const evidence = retrieval.evidence.slice(0, maxEvidence);
       // callGroqAPI injects a JSON {"reply":...} system contract and strips the
       // wrapper, so the answer arrives as clean plain text.

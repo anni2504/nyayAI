@@ -234,7 +234,7 @@ JSON SCHEMA:
 
   let parsed: any = null;
   try {
-    parsed = await callGroqStructuredJSON(prompt, 0.1, 1024);
+    parsed = await callGroqStructuredJSON(prompt, 0.1, 2048);
   } catch (err: any) {
     logger.warn(`Groq structured draft call error: ${err.message}`);
   }
@@ -320,7 +320,7 @@ JSON SCHEMA:
 
   let parsed: any = null;
   try {
-    parsed = await callGroqStructuredJSON(prompt, 0.0, 800);
+    parsed = await callGroqStructuredJSON(prompt, 0.0, 1536);
   } catch (err: any) {
     logger.warn(`Groq timeline extraction error: ${err.message}`);
   }
@@ -450,7 +450,7 @@ JSON SCHEMA:
 
   let parsed: any = null;
   try {
-    parsed = await callGroqStructuredJSON(prompt, 0.0, 900);
+    parsed = await callGroqStructuredJSON(prompt, 0.0, 1536);
   } catch (err: any) {
     logger.warn(`Groq fact extraction error: ${err.message}`);
   }
