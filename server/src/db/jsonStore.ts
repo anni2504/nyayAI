@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import type { DatabaseStore, UserRecord, BookingRecord, ConsultationLogRecord, CaseRecord, DocumentRecord, SavedAdvocateRecord, CaseMessageRecord, CaseStateSnapshotRecord, AdvocateProfileRecord, AdvocateCaseHistoryRecord, ConsultationNoteRecord, VerificationCodeRecord, ConsultationMessageRecord, AdvocateDirectoryEntry, BookingStatus, DatabaseDriver } from './types.js';
+import type { DatabaseStore, UserRecord, BookingRecord, ConsultationLogRecord, CaseRecord, DocumentRecord, DocumentMessageRecord, SavedAdvocateRecord, CaseMessageRecord, CaseStateSnapshotRecord, AdvocateProfileRecord, AdvocateCaseHistoryRecord, ConsultationNoteRecord, VerificationCodeRecord, ConsultationMessageRecord, AdvocateDirectoryEntry, BookingStatus, DatabaseDriver } from './types.js';
 import type { Role } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
@@ -18,6 +18,7 @@ interface DatabaseSchema {
   consultations: ConsultationLogRecord[];
   cases: CaseRecord[];
   documents: DocumentRecord[];
+  documentMessages: DocumentMessageRecord[];
   savedAdvocates: SavedAdvocateRecord[];
   caseMessages: CaseMessageRecord[];
   caseStateSnapshots: CaseStateSnapshotRecord[];
@@ -35,6 +36,7 @@ function emptySchema(): DatabaseSchema {
     consultations: [],
     cases: [],
     documents: [],
+    documentMessages: [],
     savedAdvocates: [],
     caseMessages: [],
     caseStateSnapshots: [],
@@ -73,6 +75,7 @@ function readDb(): DatabaseSchema {
         consultations: parsed.consultations || [],
         cases: parsed.cases || [],
         documents: parsed.documents || [],
+        documentMessages: parsed.documentMessages || [],
         savedAdvocates: parsed.savedAdvocates || [],
         caseMessages: parsed.caseMessages || [],
         caseStateSnapshots: parsed.caseStateSnapshots || [],
@@ -520,16 +523,62 @@ export function createJsonStore(): DatabaseStore {
       return data.documents.find(d => d.id === docId && d.client_id === clientId);
     },
 
+    async updateDocument(
+      docId: string,
+      clientId: string,
+      updates: Partial<Pick<DocumentRecord, 'name' | 'category' | 'document_type' | 'case_id' | 'summary' | 'analysis_status'>>
+    ): Promise<DocumentRecord | undefined> {
+      const data = readDb();
+      const index = data.documents.findIndex(d => d.id === docId && d.client_id === clientId);
+      if (index === -1) return undefined;
+      data.documents[index] = {
+        ...data.documents[index],
+        ...updates,
+        updated_at: new Date().toISOString()
+      };
+      writeDb(data);
+      return data.documents[index];
+    },
+
+    async updateDocumentExtraction(
+      docId: string,
+      clientId: string,
+      extractedText: string,
+      extractionEngine: string,
+      extractionStatus: string
+    ): Promise<DocumentRecord | undefined> {
+      const data = readDb();
+      const index = data.documents.findIndex(d => d.id === docId && d.client_id === clientId);
+      if (index === -1) return undefined;
+      data.documents[index] = {
+        ...data.documents[index],
+        extracted_text: extractedText,
+        extraction_engine: extractionEngine,
+        extraction_status: extractionStatus,
+        updated_at: new Date().toISOString()
+      };
+      writeDb(data);
+      return data.documents[index];
+    },
+
     async deleteDocument(docId: string, clientId: string): Promise<boolean> {
       const data = readDb();
       const index = data.documents.findIndex(d => d.id === docId && d.client_id === clientId);
       if (index === -1) return false;
       data.documents.splice(index, 1);
+      data.documentMessages = (data.documentMessages || []).filter(m => !(m.doc_id === docId && m.client_id === clientId));
       writeDb(data);
       return true;
     },
 
-    async updateDocumentAnalysis(docId: string, clientId: string, analysis: DocumentRecord['analysis'], analysisStatus: string, summary: string): Promise<DocumentRecord | undefined> {
+    async updateDocumentAnalysis(
+      docId: string,
+      clientId: string,
+      analysis: DocumentRecord['analysis'],
+      analysisStatus: string,
+      summary: string,
+      extra?: { category?: string; document_type?: string }
+    ): Promise<DocumentRecord | undefined> {
       const data = readDb();
       const index = data.documents.findIndex(d => d.id === docId && d.client_id === clientId);
       if (index === -1) return undefined;
@@ -538,10 +587,41 @@ export function createJsonStore(): DatabaseStore {
         analysis: analysis || null,
         analysis_status: analysisStatus,
         summary,
+        ...(extra?.category ? { category: extra.category } : {}),
+        ...(extra?.document_type ? { document_type: extra.document_type } : {}),
         updated_at: new Date().toISOString()
       };
       writeDb(data);
       return data.documents[index];
+    },
+
+    async saveDocumentFile(): Promise<void> {
+      // JSON driver persists raw bytes on disk under uploads/vault/; no-op here.
+    },
+
+    async getDocumentFile(): Promise<{ mimeType: string; content: Buffer } | undefined> {
+      return undefined;
+    },
+
+    async getDocumentMessages(docId: string, clientId: string): Promise<DocumentMessageRecord[]> {
+      const data = readDb();
+      return (data.documentMessages || [])
+        .filter(m => m.doc_id === docId && m.client_id === clientId)
+        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    },
+
+    async addDocumentMessage(record: DocumentMessageRecord): Promise<DocumentMessageRecord> {
+      const data = readDb();
+      if (!data.documentMessages) data.documentMessages = [];
+      data.documentMessages.push(record);
+      writeDb(data);
+      return record;
+    },
+
+    async clearDocumentMessages(docId: string, clientId: string): Promise<void> {
+      const data = readDb();
+      data.documentMessages = (data.documentMessages || []).filter(m => !(m.doc_id === docId && m.client_id === clientId));
+      writeDb(data);
     },
 
     // SAVED ADVOCATE OPERATIONS

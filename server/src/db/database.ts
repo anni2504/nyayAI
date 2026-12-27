@@ -112,8 +112,17 @@ export const db: DatabaseStore = {
   createDocument: record => store().createDocument(record),
   getDocumentsForClient: clientId => store().getDocumentsForClient(clientId),
   findDocumentByIdAndClient: (docId, clientId) => store().findDocumentByIdAndClient(docId, clientId),
+  updateDocument: (docId, clientId, updates) => store().updateDocument(docId, clientId, updates),
+  updateDocumentExtraction: (docId, clientId, extractedText, extractionEngine, extractionStatus) =>
+    store().updateDocumentExtraction(docId, clientId, extractedText, extractionEngine, extractionStatus),
   deleteDocument: (docId, clientId) => store().deleteDocument(docId, clientId),
-  updateDocumentAnalysis: (docId, clientId, analysis, analysisStatus, summary) => store().updateDocumentAnalysis(docId, clientId, analysis, analysisStatus, summary),
+  updateDocumentAnalysis: (docId, clientId, analysis, analysisStatus, summary, extra) =>
+    store().updateDocumentAnalysis(docId, clientId, analysis, analysisStatus, summary, extra),
+  saveDocumentFile: (docId, mimeType, content) => store().saveDocumentFile(docId, mimeType, content),
+  getDocumentFile: (docId, clientId) => store().getDocumentFile(docId, clientId),
+  getDocumentMessages: (docId, clientId) => store().getDocumentMessages(docId, clientId),
+  addDocumentMessage: record => store().addDocumentMessage(record),
+  clearDocumentMessages: (docId, clientId) => store().clearDocumentMessages(docId, clientId),
 
   createSavedAdvocate: record => store().createSavedAdvocate(record),
   getSavedAdvocatesForClient: clientId => store().getSavedAdvocatesForClient(clientId),

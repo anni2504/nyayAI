@@ -1,11 +1,12 @@
-import React from 'react';
-import { Home, FolderKanban, Sparkles, FileText, Search, Bookmark, Calendar, Settings, Scale, Headphones, ArrowRight, ArrowUpRight } from 'lucide-react';
+import React, { useState } from 'react';
+import { Home, FolderKanban, Sparkles, FileText, Search, Bookmark, Calendar, Settings, Scale, Headphones, ArrowRight, ArrowUpRight, X, Mail } from 'lucide-react';
 
 interface ClientSidebarProps {
   currentPath: string;
 }
 
 export const ClientSidebar: React.FC<ClientSidebarProps> = ({ currentPath }) => {
+  const [showSupportModal, setShowSupportModal] = useState(false);
 
   const navItems = [
     { label: 'Home', path: '#/client', icon: Home },
@@ -106,7 +107,7 @@ export const ClientSidebar: React.FC<ClientSidebarProps> = ({ currentPath }) => 
             </p>
           </div>
           <button
-            onClick={() => window.location.hash = '#/client/copilot'}
+            onClick={() => setShowSupportModal(true)}
             className="text-xs font-bold text-[#D89947] hover:text-amber-300 inline-flex items-center space-x-1 pt-0.5 cursor-pointer"
           >
             <span>Contact Support</span>
@@ -123,6 +124,55 @@ export const ClientSidebar: React.FC<ClientSidebarProps> = ({ currentPath }) => 
         </div>
 
       </div>
+
+      {showSupportModal && (
+        <div
+          className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => { if (e.target === e.currentTarget) setShowSupportModal(false); }}
+        >
+          <div className="bg-white text-slate-900 rounded-3xl border border-[#E8E2D5] shadow-2xl max-w-sm w-full p-6 space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-950">NYAYAI Support</h3>
+                <p className="text-xs text-slate-600 mt-0.5">We&apos;re here to help with your account or documents.</p>
+              </div>
+              <button
+                onClick={() => setShowSupportModal(false)}
+                aria-label="Close support dialog"
+                className="p-1.5 text-slate-400 hover:text-slate-800 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3.5 bg-[#FAF8F5] rounded-2xl border border-[#E8E2D5] space-y-2 text-xs">
+              <div className="flex items-center gap-2 font-bold text-slate-900">
+                <Mail className="w-4 h-4 text-amber-600" />
+                <span>support@nyayai.in</span>
+              </div>
+              <p className="text-slate-600 font-medium">
+                For legal questions about your active case, use the AI Legal Assistant or book a consultation with a verified advocate.
+              </p>
+            </div>
+            <div className="flex gap-2">
+              <a
+                href="#/client/copilot"
+                onClick={() => setShowSupportModal(false)}
+                className="flex-1 text-center bg-slate-950 hover:bg-slate-900 text-amber-400 font-bold text-xs py-2.5 rounded-xl"
+              >
+                Open AI Assistant
+              </a>
+              <button
+                onClick={() => setShowSupportModal(false)}
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs py-2.5 rounded-xl cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </aside>
   );

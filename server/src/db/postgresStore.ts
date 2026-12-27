@@ -1,5 +1,5 @@
 import pg from 'pg';
-import type { DatabaseStore, UserRecord, BookingRecord, ConsultationLogRecord, CaseRecord, DocumentRecord, SavedAdvocateRecord, CaseMessageRecord, CaseStateSnapshotRecord, AdvocateProfileRecord, AdvocateCaseHistoryRecord, ConsultationNoteRecord, VerificationCodeRecord, ConsultationMessageRecord, AdvocateDirectoryEntry, BookingStatus, DatabaseDriver } from './types.js';
+import type { DatabaseStore, UserRecord, BookingRecord, ConsultationLogRecord, CaseRecord, DocumentRecord, DocumentMessageRecord, SavedAdvocateRecord, CaseMessageRecord, CaseStateSnapshotRecord, AdvocateProfileRecord, AdvocateCaseHistoryRecord, ConsultationNoteRecord, VerificationCodeRecord, ConsultationMessageRecord, AdvocateDirectoryEntry, BookingStatus, DatabaseDriver } from './types.js';
 import type { Role } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS documents (
   case_id          TEXT,
   name             TEXT NOT NULL,
   size             TEXT,
+  size_bytes       BIGINT,
   type             TEXT,
   category         TEXT,
   document_type    TEXT,
@@ -136,11 +137,40 @@ CREATE TABLE IF NOT EXISTS documents (
   upload_date      TEXT,
   analysis_status  TEXT NOT NULL,
   analysis         TEXT,
+  storage_key      TEXT,
+  extracted_text   TEXT,
+  extraction_engine TEXT,
+  extraction_status TEXT,
   created_at       TIMESTAMPTZ NOT NULL,
   updated_at       TIMESTAMPTZ NOT NULL
 );
 
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS size_bytes BIGINT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS extracted_text TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_engine TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_status TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_documents_client ON documents (client_id);
+
+CREATE TABLE IF NOT EXISTS document_files (
+  doc_id     TEXT PRIMARY KEY REFERENCES documents (id) ON DELETE CASCADE,
+  mime_type  TEXT NOT NULL,
+  content    BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS document_messages (
+  id         TEXT PRIMARY KEY,
+  doc_id     TEXT NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+  client_id  TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content    TEXT NOT NULL,
+  citations  TEXT,
+  created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_messages_doc ON document_messages (doc_id, created_at);
 
 CREATE TABLE IF NOT EXISTS case_messages (
   id         TEXT PRIMARY KEY,
@@ -238,6 +268,99 @@ CREATE TABLE IF NOT EXISTS saved_advocates (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_advocates_client_adv ON saved_advocates (client_id, advocate_id);
+
+-- ---- Phase 10 legal-corpus provenance (idempotent; writes gated by NYAYAI_PG_PROVENANCE) ----
+
+CREATE TABLE IF NOT EXISTS legal_case_documents (
+  document_id   TEXT PRIMARY KEY,
+  s3_key        TEXT NOT NULL,
+  s3_version_id TEXT NOT NULL,
+  title         TEXT,
+  document_type TEXT,
+  case_id       TEXT,
+  case_number   TEXT,
+  advocate_id   TEXT,
+  practice_area TEXT,
+  court         TEXT,
+  court_level   TEXT,
+  jurisdiction  TEXT,
+  state         TEXT,
+  city          TEXT,
+  filing_year   TEXT,
+  case_status   TEXT,
+  procedural_stage TEXT,
+  synthetic_status TEXT,
+  source_type   TEXT,
+  corpus_version TEXT,
+  chunk_count   INTEGER NOT NULL DEFAULT 0,
+  content_hash  TEXT,
+  ingested_at   TIMESTAMPTZ NOT NULL,
+  updated_at    TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_legal_case_docs_key ON legal_case_documents (s3_key);
+CREATE INDEX IF NOT EXISTS idx_legal_case_docs_advocate ON legal_case_documents (advocate_id);
+CREATE INDEX IF NOT EXISTS idx_legal_case_docs_area ON legal_case_documents (practice_area);
+
+CREATE TABLE IF NOT EXISTS legal_case_chunks (
+  chunk_id     TEXT PRIMARY KEY,
+  document_id  TEXT NOT NULL REFERENCES legal_case_documents (document_id) ON DELETE CASCADE,
+  chunk_index  INTEGER NOT NULL,
+  section      TEXT,
+  page         TEXT,
+  paragraph    TEXT,
+  text         TEXT NOT NULL,
+  vector_id    TEXT,
+  embedding_model TEXT,
+  embedding_version TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_legal_case_chunks_doc ON legal_case_chunks (document_id, chunk_index);
+
+CREATE TABLE IF NOT EXISTS corpus_ingestion_manifest (
+  run_id         TEXT PRIMARY KEY,
+  corpus_version TEXT NOT NULL,
+  source_type    TEXT NOT NULL,
+  mode           TEXT NOT NULL,
+  scope          TEXT NOT NULL,
+  discovered     INTEGER NOT NULL,
+  processed      INTEGER NOT NULL,
+  skipped        INTEGER NOT NULL,
+  failed         INTEGER NOT NULL,
+  requires_ocr   INTEGER NOT NULL,
+  chunks         INTEGER NOT NULL,
+  embeddings     INTEGER NOT NULL,
+  vectors_inserted INTEGER NOT NULL,
+  provider       TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  dimension      INTEGER NOT NULL,
+  fixture        BOOLEAN NOT NULL,
+  status         TEXT NOT NULL,
+  elapsed_ms     INTEGER NOT NULL,
+  errors         TEXT,
+  created_at     TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS corpus_generation_manifest (
+  corpus_version TEXT PRIMARY KEY,
+  seed           TEXT NOT NULL,
+  advocates      INTEGER NOT NULL,
+  cases_generated INTEGER NOT NULL,
+  cases_written  INTEGER NOT NULL,
+  pdfs_valid     INTEGER NOT NULL,
+  pdfs_invalid   INTEGER NOT NULL,
+  distinct_matter_kinds INTEGER NOT NULL,
+  distinct_skeletons INTEGER NOT NULL,
+  max_skeleton_multiplicity INTEGER NOT NULL,
+  pages_total    INTEGER NOT NULL,
+  pages_min      INTEGER NOT NULL,
+  pages_max      INTEGER NOT NULL,
+  pages_avg      NUMERIC NOT NULL,
+  duplicate_pdf_hashes INTEGER NOT NULL,
+  generated_at   TIMESTAMPTZ NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL
+);
 `;
 
 function mapUserRow(row: any): UserRecord {
@@ -319,6 +442,7 @@ function mapDocumentRow(row: any): DocumentRecord {
     case_id: row.case_id || null,
     name: row.name,
     size: row.size || '',
+    size_bytes: row.size_bytes !== null && row.size_bytes !== undefined ? Number(row.size_bytes) : undefined,
     type: row.type || '',
     category: row.category || '',
     document_type: row.document_type || (row.type || '').charAt(0).toUpperCase() + (row.type || '').slice(1),
@@ -326,8 +450,24 @@ function mapDocumentRow(row: any): DocumentRecord {
     upload_date: row.upload_date || (row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at),
     analysis_status: row.analysis_status,
     analysis: row.analysis || null,
+    storage_key: row.storage_key || null,
+    extracted_text: row.extracted_text || null,
+    extraction_engine: row.extraction_engine || null,
+    extraction_status: row.extraction_status || null,
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at
+  };
+}
+
+function mapDocumentMessageRow(row: any): DocumentMessageRecord {
+  return {
+    id: row.id,
+    doc_id: row.doc_id,
+    client_id: row.client_id,
+    role: row.role,
+    content: row.content,
+    citations: row.citations || null,
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at
   };
 }
 
@@ -1019,15 +1159,17 @@ export async function initPostgresStore(): Promise<DatabaseStore> {
     // DOCUMENT OPERATIONS
     async createDocument(record: DocumentRecord): Promise<DocumentRecord> {
       const { rows } = await client.query(
-        `INSERT INTO documents (id, client_id, case_id, name, size, type, category, document_type,
-                                summary, upload_date, analysis_status, analysis, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+        `INSERT INTO documents (id, client_id, case_id, name, size, size_bytes, type, category, document_type,
+                                summary, upload_date, analysis_status, analysis, storage_key, extracted_text,
+                                extraction_engine, extraction_status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
         [
           record.id,
           record.client_id,
           record.case_id || null,
           record.name,
           record.size || null,
+          record.size_bytes ?? null,
           record.type || null,
           record.category || null,
           record.document_type || null,
@@ -1035,6 +1177,10 @@ export async function initPostgresStore(): Promise<DatabaseStore> {
           record.upload_date || nowIso(),
           record.analysis_status,
           record.analysis || null,
+          record.storage_key || null,
+          record.extracted_text || null,
+          record.extraction_engine || null,
+          record.extraction_status || 'NOT_EXTRACTED',
           record.created_at,
           record.created_at
         ]
@@ -1044,7 +1190,7 @@ export async function initPostgresStore(): Promise<DatabaseStore> {
 
     async getDocumentsForClient(clientId: string): Promise<DocumentRecord[]> {
       const { rows } = await client.query(
-        'SELECT * FROM documents WHERE client_id = $1 ORDER BY upload_date DESC',
+        'SELECT * FROM documents WHERE client_id = $1 ORDER BY upload_date DESC, created_at DESC',
         [clientId]
       );
       return rows.map(mapDocumentRow);
@@ -1058,6 +1204,49 @@ export async function initPostgresStore(): Promise<DatabaseStore> {
       return rows[0] ? mapDocumentRow(rows[0]) : undefined;
     },
 
+    async updateDocument(
+      docId: string,
+      clientId: string,
+      updates: Partial<Pick<DocumentRecord, 'name' | 'category' | 'document_type' | 'case_id' | 'summary' | 'analysis_status'>>
+    ): Promise<DocumentRecord | undefined> {
+      const sets: string[] = [];
+      const values: any[] = [docId, clientId];
+      let idx = 3;
+      const push = (col: string, val: any) => {
+        sets.push(`${col} = $${idx++}`);
+        values.push(val);
+      };
+      if (updates.name !== undefined) push('name', updates.name);
+      if (updates.category !== undefined) push('category', updates.category);
+      if (updates.document_type !== undefined) push('document_type', updates.document_type);
+      if (updates.case_id !== undefined) push('case_id', updates.case_id);
+      if (updates.summary !== undefined) push('summary', updates.summary);
+      if (updates.analysis_status !== undefined) push('analysis_status', updates.analysis_status);
+      push('updated_at', nowIso());
+
+      const { rows } = await client.query(
+        `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND client_id = $2 RETURNING *`,
+        values
+      );
+      return rows[0] ? mapDocumentRow(rows[0]) : undefined;
+    },
+
+    async updateDocumentExtraction(
+      docId: string,
+      clientId: string,
+      extractedText: string,
+      extractionEngine: string,
+      extractionStatus: string
+    ): Promise<DocumentRecord | undefined> {
+      const { rows } = await client.query(
+        `UPDATE documents
+         SET extracted_text = $3, extraction_engine = $4, extraction_status = $5, updated_at = $6
+         WHERE id = $1 AND client_id = $2 RETURNING *`,
+        [docId, clientId, extractedText, extractionEngine, extractionStatus, nowIso()]
+      );
+      return rows[0] ? mapDocumentRow(rows[0]) : undefined;
+    },
+
     async deleteDocument(docId: string, clientId: string): Promise<boolean> {
       const { rowCount } = await client.query(
         'DELETE FROM documents WHERE id = $1 AND client_id = $2',
@@ -1066,13 +1255,83 @@ export async function initPostgresStore(): Promise<DatabaseStore> {
       return (rowCount ?? 0) > 0;
     },
 
-    async updateDocumentAnalysis(docId: string, clientId: string, analysis: DocumentRecord['analysis'], analysisStatus: string, summary: string): Promise<DocumentRecord | undefined> {
+    async updateDocumentAnalysis(
+      docId: string,
+      clientId: string,
+      analysis: DocumentRecord['analysis'],
+      analysisStatus: string,
+      summary: string,
+      extra?: { category?: string; document_type?: string }
+    ): Promise<DocumentRecord | undefined> {
+      const sets: string[] = [
+        'analysis = $3',
+        'analysis_status = $4',
+        'summary = $5',
+        'updated_at = $6'
+      ];
+      const values: any[] = [docId, clientId, analysis || null, analysisStatus, summary, nowIso()];
+      let idx = 7;
+      if (extra?.category) {
+        sets.push(`category = $${idx++}`);
+        values.push(extra.category);
+      }
+      if (extra?.document_type) {
+        sets.push(`document_type = $${idx++}`);
+        values.push(extra.document_type);
+      }
       const { rows } = await client.query(
-        `UPDATE documents SET analysis = $3, analysis_status = $4, summary = $5, updated_at = $6
-         WHERE id = $1 AND client_id = $2 RETURNING *`,
-        [docId, clientId, analysis || null, analysisStatus, summary, nowIso()]
+        `UPDATE documents SET ${sets.join(', ')} WHERE id = $1 AND client_id = $2 RETURNING *`,
+        values
       );
       return rows[0] ? mapDocumentRow(rows[0]) : undefined;
+    },
+
+    async saveDocumentFile(docId: string, mimeType: string, content: Buffer): Promise<void> {
+      await client.query(
+        `INSERT INTO document_files (doc_id, mime_type, content, created_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (doc_id) DO UPDATE SET mime_type = EXCLUDED.mime_type, content = EXCLUDED.content`,
+        [docId, mimeType, content, nowIso()]
+      );
+    },
+
+    async getDocumentFile(docId: string, clientId: string): Promise<{ mimeType: string; content: Buffer } | undefined> {
+      const { rows } = await client.query(
+        `SELECT f.mime_type, f.content
+         FROM document_files f
+         INNER JOIN documents d ON d.id = f.doc_id
+         WHERE f.doc_id = $1 AND d.client_id = $2
+         LIMIT 1`,
+        [docId, clientId]
+      );
+      if (!rows[0]) return undefined;
+      return { mimeType: rows[0].mime_type, content: rows[0].content };
+    },
+
+    async getDocumentMessages(docId: string, clientId: string): Promise<DocumentMessageRecord[]> {
+      const { rows } = await client.query(
+        `SELECT * FROM document_messages
+         WHERE doc_id = $1 AND client_id = $2
+         ORDER BY created_at ASC`,
+        [docId, clientId]
+      );
+      return rows.map(mapDocumentMessageRow);
+    },
+
+    async addDocumentMessage(record: DocumentMessageRecord): Promise<DocumentMessageRecord> {
+      const { rows } = await client.query(
+        `INSERT INTO document_messages (id, doc_id, client_id, role, content, citations, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [record.id, record.doc_id, record.client_id, record.role, record.content, record.citations || null, record.created_at]
+      );
+      return mapDocumentMessageRow(rows[0]);
+    },
+
+    async clearDocumentMessages(docId: string, clientId: string): Promise<void> {
+      await client.query(
+        'DELETE FROM document_messages WHERE doc_id = $1 AND client_id = $2',
+        [docId, clientId]
+      );
     },
 
     // SAVED ADVOCATE OPERATIONS

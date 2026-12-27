@@ -170,20 +170,48 @@ export interface DocumentAnalysisResult {
   fileType: string;
   documentCategory: DocumentCategory;
   documentType: string;
+  documentTitle?: string;
   isRelevant: boolean;
-  relevanceScore: number;
+  relevanceScore: number | null;
+  relevanceRationale?: string;
   unrelatedReason?: string;
   privacyNoticeRequired: boolean;
+  privacyWarnings?: string[];
   maskedIdentifier?: string;
-  analysisStatus: 'UPLOADING' | 'ANALYZING' | 'ANALYZED' | 'REVIEW REQUIRED' | 'FAILED';
+  analysisStatus: 'STORED' | 'UPLOADING' | 'ANALYZING' | 'ANALYZED' | 'REVIEW REQUIRED' | 'FAILED';
   extractedEntities: DocumentExtractedEntities;
   extractedCaseFacts: string[];
+  keyObservations?: string[];
+  potentialRelevance?: string;
+  identificationDetails?: {
+    holderName?: string | null;
+    idType?: string | null;
+    maskedIdNumber?: string | null;
+    dateOfBirth?: string | null;
+    issueDate?: string | null;
+    expiryDate?: string | null;
+    issuingAuthority?: string | null;
+  };
+  backgroundDetails?: {
+    personName?: string | null;
+    education?: string[];
+    experience?: string[];
+    skills?: string[];
+    contactSummary?: string | null;
+    highlights?: string[];
+  };
+  suggestedQuestions?: string[];
   confidence: number;
   relevantParameters: string[];
   contradictions: Array<{ field: string; clientValue: any; documentValue: any }>;
   summary: string;
   analysisResponseText: string;
   readinessContribution: number;
+  modelUsed?: string;
+  extractionEngine?: string;
+  pageCount?: number;
+  analyzedAt?: string;
+  errorReason?: string;
 }
 
 export interface VaultDocumentItem {

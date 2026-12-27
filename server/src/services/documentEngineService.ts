@@ -10,39 +10,27 @@ import { analyzeDocumentWithGroqLLM } from './groqService.js';
 import { db } from '../db/database.js';
 import { createInitialCaseState } from './caseEngineService.js';
 import { stateFromRecord, persistCaseState } from './caseService.js';
+import {
+  ALLOWED_EXTENSIONS,
+  MAX_UPLOAD_BYTES,
+  extractDocumentText,
+  readVaultFile,
+  writeVaultFile,
+  generateStorageKey
+} from './documentTextService.js';
 
-// Multer storage setup (Use os.tmpdir() on Vercel serverless read-only environment)
-const uploadDir = process.env.VERCEL === '1'
-  ? path.join(os.tmpdir(), 'uploads')
-  : path.join(process.cwd(), 'uploads');
-
-if (!fs.existsSync(uploadDir)) {
-  try {
-    fs.mkdirSync(uploadDir, { recursive: true });
-  } catch (err) {
-    logger.warn('Could not create upload directory:', err);
-  }
-}
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, `${uniqueSuffix}-${file.originalname}`);
-  }
-});
-
+// Memory storage so magic bytes, MIME type, extension, and size are validated BEFORE writing to disk or DB.
 export const uploadMiddleware = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB limit
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES }, // 10 MB limit
   fileFilter: (req, file, cb) => {
-    const allowedTypes = ['.pdf', '.png', '.jpg', '.jpeg'];
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (allowedTypes.includes(ext)) {
-      cb(null, true);
-    } else {
-      cb(null, false);
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_EXTENSIONS.has(ext)) {
+      const err: any = new Error(`Invalid file format "${ext || 'unknown'}". Supported formats: PDF, PNG, JPG, JPEG.`);
+      err.statusCode = 400;
+      return cb(err);
     }
+    cb(null, true);
   }
 });
 
@@ -161,8 +149,9 @@ export async function analyzeDocumentContentAsync(
     return { analysis: failedResult, updatedCaseState: caseState };
   }
 
-  // 3. TRY GROQ LLM ANALYSIS PIPELINE
-  const groqAnalysis = await analyzeDocumentWithGroqLLM(filename, fileSize, fileType);
+  // 3. TRY GROQ LLM ANALYSIS PIPELINE (used by legacy chat flow)
+  const groqRes = await analyzeDocumentWithGroqLLM(filename, fileSize, fileType, userMessage || '');
+  const groqAnalysis = groqRes.ok ? groqRes.data : null;
 
   let docCategory: DocumentCategory = 'CASE_DOCUMENT';
   let docType = 'Legal Document';
@@ -573,8 +562,8 @@ function createEmptyEntities(): DocumentExtractedEntities {
     personNames: [],
     importantDates: [],
     firOrCaseNumbers: [],
-    jurisdiction: 'Bengaluru',
-    courtOrPoliceStation: 'Not specified',
+    jurisdiction: '',
+    courtOrPoliceStation: '',
     legalSections: [],
     clauses: [],
     obligations: [],
@@ -596,66 +585,401 @@ function saveOrUpdateVaultDoc(caseState: CaseState, item: VaultDocumentItem) {
 }
 
 /**
- * Phase 4 explicit one-time Document Intelligence run for a stored document.
- * - Runs only when the caller explicitly invokes analysis (never on upload).
- * - If the document record already carries completed analysis, returns it
- *   without re-running (per-document/version semantics; a new version is a new
- *   document record). Pass { force: true } only for a deliberate re-analysis.
- * - When linked to a case, merges extracted facts into the case state and
- *   persists both the analysis and the updated case state to the database.
+ * Load the stored binary bytes for an owned document (disk first, Postgres document_files fallback).
+ */
+export async function loadStoredDocumentBytes(documentRecord: DocumentRecord): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  if (documentRecord.storage_key) {
+    const onDisk = readVaultFile(documentRecord.storage_key);
+    if (onDisk) {
+      return { buffer: onDisk, mimeType: documentRecord.type || 'application/octet-stream' };
+    }
+  }
+
+  const fromDb = await db.getDocumentFile(documentRecord.id, documentRecord.client_id);
+  if (fromDb && fromDb.content && fromDb.content.length > 0) {
+    // Re-hydrate local cache best-effort for faster subsequent reads.
+    try {
+      const key = documentRecord.storage_key || generateStorageKey(documentRecord.name);
+      writeVaultFile(key, fromDb.content);
+    } catch {
+      // Non-fatal
+    }
+    return { buffer: fromDb.content, mimeType: fromDb.mimeType || documentRecord.type || 'application/octet-stream' };
+  }
+
+  return null;
+}
+
+const VALID_CATEGORIES = new Set<DocumentCategory>(['IDENTITY', 'CASE_DOCUMENT', 'SUPPORTING_EVIDENCE', 'PERSONAL']);
+
+function normalizeCategory(raw: any): DocumentCategory {
+  const upper = String(raw || '').toUpperCase().trim();
+  if (VALID_CATEGORIES.has(upper as DocumentCategory)) {
+    return upper as DocumentCategory;
+  }
+  return 'PERSONAL';
+}
+
+function buildDefaultQuestions(category: DocumentCategory, docType: string): string[] {
+  if (category === 'IDENTITY') {
+    return [
+      'What type of identity document is this?',
+      'What name and issuing authority appear on it?',
+      'Is there an issue date or expiry date?',
+      'What privacy risks should I be aware of before sharing this?'
+    ];
+  }
+  if (category === 'PERSONAL' || /resume|cv|biodata/i.test(docType)) {
+    return [
+      'Summarize this document.',
+      'What educational qualifications are mentioned?',
+      'Summarize the key experience or background details.',
+      'What important dates or contact details appear?'
+    ];
+  }
+  if (category === 'SUPPORTING_EVIDENCE') {
+    return [
+      'Summarize this evidence document.',
+      'What dates and monetary amounts are shown?',
+      'Which parties or entities are mentioned?',
+      'How could this document be relevant to a legal dispute?'
+    ];
+  }
+  return [
+    'Summarize this document.',
+    'What are the important dates and deadlines?',
+    'Who are the parties involved?',
+    'What legal provisions, clauses, or obligations are mentioned?'
+  ];
+}
+
+/**
+ * Explicit Document Intelligence run for a stored, owned document.
+ * - Never runs on upload; only when the user explicitly clicks Analyze / Re-analyze.
+ * - Reads actual stored file bytes, extracts real text (PDF parser / OCR for scans & images),
+ *   and sends real extracted text to Groq (primary qwen/qwen3.8-27b, fallback openai/gpt-oss-120b).
+ * - Never fabricates results or emits ANALYZED when extraction or Groq fails.
  */
 export async function analyzeStoredDocument(
   documentRecord: DocumentRecord,
   caseRecord?: CaseRecord,
   options?: { force?: boolean }
-): Promise<{ analysis: DocumentAnalysisResult; analysisJson: string; updatedCaseState: CaseState; alreadyAnalyzed: boolean }> {
-  if (documentRecord.analysis && !options?.force) {
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  error?: string;
+  analysis: DocumentAnalysisResult;
+  analysisJson: string;
+  updatedCaseState?: CaseState;
+  alreadyAnalyzed: boolean;
+  document?: DocumentRecord;
+}> {
+  // Reuse completed analysis unless user explicitly requested re-analysis (force=true).
+  if (documentRecord.analysis && documentRecord.analysis_status === 'ANALYZED' && !options?.force) {
     const existingAnalysis = parseStoredAnalysis(documentRecord.analysis);
-    const caseState = caseRecord ? stateFromRecord(caseRecord) : createInitialCaseState(documentRecord.id || `doc-${Date.now()}`);
-    return { analysis: existingAnalysis, analysisJson: JSON.stringify(existingAnalysis), updatedCaseState: caseState, alreadyAnalyzed: true };
+    return {
+      ok: true,
+      statusCode: 200,
+      analysis: existingAnalysis,
+      analysisJson: JSON.stringify(existingAnalysis),
+      alreadyAnalyzed: true,
+      document: documentRecord
+    };
   }
 
-  const standaloneCaseId = `doc-${documentRecord.id}`;
-  const caseState = caseRecord
-    ? stateFromRecord(caseRecord)
-    : (() => {
-        const st = createInitialCaseState(standaloneCaseId);
-        st.title = `Document Review — ${documentRecord.name}`;
-        return st;
-      })();
+  // 1. Retrieve actual stored file bytes.
+  const fileData = await loadStoredDocumentBytes(documentRecord);
+  if (!fileData) {
+    const errMsg = 'The original uploaded file could not be retrieved from storage. Please re-upload the document to analyze it.';
+    const failedResult: DocumentAnalysisResult = {
+      documentId: documentRecord.id,
+      filename: documentRecord.name,
+      fileSize: documentRecord.size,
+      fileType: documentRecord.type || 'application/octet-stream',
+      documentCategory: normalizeCategory(documentRecord.category),
+      documentType: documentRecord.document_type || 'Document',
+      isRelevant: false,
+      relevanceScore: null,
+      privacyNoticeRequired: documentRecord.category === 'IDENTITY',
+      analysisStatus: 'FAILED',
+      extractedEntities: createEmptyEntities(),
+      extractedCaseFacts: [],
+      confidence: 0,
+      relevantParameters: [],
+      contradictions: [],
+      summary: `Analysis failed: ${errMsg}`,
+      analysisResponseText: errMsg,
+      readinessContribution: 0,
+      errorReason: errMsg,
+      analyzedAt: new Date().toISOString()
+    };
+    const json = JSON.stringify(failedResult);
+    const updatedDoc = await db.updateDocumentAnalysis(documentRecord.id, documentRecord.client_id, json, 'FAILED', failedResult.summary);
+    return { ok: false, statusCode: 422, error: errMsg, analysis: failedResult, analysisJson: json, alreadyAnalyzed: false, document: updatedDoc };
+  }
 
-  const result = await analyzeDocumentContentAsync(
-    caseState,
+  // 2. Extract real text (with OCR fallback for images and scanned PDFs).
+  let extractedText = documentRecord.extracted_text || '';
+  let extractionEngine = documentRecord.extraction_engine || '';
+  let extractionStatus = documentRecord.extraction_status || 'NOT_EXTRACTED';
+  let pageCount = 1;
+
+  if (!extractedText || options?.force || extractionStatus === 'FAILED' || extractionStatus === 'EMPTY') {
+    const extraction = await extractDocumentText(fileData.buffer, documentRecord.name, fileData.mimeType);
+    extractedText = extraction.text;
+    extractionEngine = extraction.engine;
+    extractionStatus = extraction.status;
+    pageCount = extraction.pageCount || 1;
+    await db.updateDocumentExtraction(
+      documentRecord.id,
+      documentRecord.client_id,
+      extractedText,
+      extractionEngine,
+      extractionStatus
+    );
+
+    if (!extractedText || extraction.status === 'EMPTY' || extraction.status === 'FAILED') {
+      const errMsg = extraction.error || 'No readable text could be extracted from this document.';
+      const failedResult: DocumentAnalysisResult = {
+        documentId: documentRecord.id,
+        filename: documentRecord.name,
+        fileSize: documentRecord.size,
+        fileType: documentRecord.type || fileData.mimeType,
+        documentCategory: normalizeCategory(documentRecord.category),
+        documentType: documentRecord.document_type || 'Document',
+        isRelevant: false,
+        relevanceScore: null,
+        privacyNoticeRequired: documentRecord.category === 'IDENTITY',
+        analysisStatus: 'FAILED',
+        extractedEntities: createEmptyEntities(),
+        extractedCaseFacts: [],
+        confidence: 0,
+        relevantParameters: [],
+        contradictions: [],
+        summary: `Extraction failed: ${errMsg}`,
+        analysisResponseText: errMsg,
+        readinessContribution: 0,
+        extractionEngine,
+        pageCount: extraction.pageCount || 0,
+        errorReason: errMsg,
+        analyzedAt: new Date().toISOString()
+      };
+      const json = JSON.stringify(failedResult);
+      const updatedDoc = await db.updateDocumentAnalysis(documentRecord.id, documentRecord.client_id, json, 'FAILED', failedResult.summary);
+      return { ok: false, statusCode: 422, error: errMsg, analysis: failedResult, analysisJson: json, alreadyAnalyzed: false, document: updatedDoc };
+    }
+  } else {
+    const pageMatches = extractedText.match(/\[Page \d+/g);
+    pageCount = pageMatches ? pageMatches.length : 1;
+  }
+
+  logger.info(`Document extraction ready for docId=${documentRecord.id} engine=${extractionEngine} chars=${extractedText.length} pages=${pageCount}`);
+
+  // 3. Run real Groq Document Intelligence on the extracted text.
+  const caseContextStr = caseRecord
+    ? `Title: ${caseRecord.title}; Jurisdiction: ${caseRecord.jurisdiction || 'N/A'}; Practice Area: ${caseRecord.practice_area || 'N/A'}`
+    : undefined;
+
+  const groqOutcome = await analyzeDocumentWithGroqLLM(
     documentRecord.name,
     documentRecord.size,
-    documentRecord.type || 'application/pdf',
-    undefined,
-    { skipChatMessage: true, forceReanalyze: options?.force }
+    documentRecord.type || fileData.mimeType,
+    extractedText,
+    { currentCategory: documentRecord.category, caseContext: caseContextStr }
   );
 
-  // Bind the analysis to the real stored vault document id, not the ephemeral one.
-  result.analysis.documentId = documentRecord.id;
-
-  const analysisJson = JSON.stringify(result.analysis);
-  await db.updateDocumentAnalysis(
-    documentRecord.id,
-    documentRecord.client_id || '',
-    analysisJson,
-    result.analysis.analysisStatus,
-    result.analysis.summary
-  );
-
-  if (caseRecord) {
-    await persistCaseState(caseRecord, result.updatedCaseState);
+  if (!groqOutcome.ok) {
+    const errMsg = groqOutcome.error || 'Groq document analysis failed.';
+    const failedResult: DocumentAnalysisResult = {
+      documentId: documentRecord.id,
+      filename: documentRecord.name,
+      fileSize: documentRecord.size,
+      fileType: documentRecord.type || fileData.mimeType,
+      documentCategory: normalizeCategory(documentRecord.category),
+      documentType: documentRecord.document_type || 'Document',
+      isRelevant: false,
+      relevanceScore: null,
+      privacyNoticeRequired: documentRecord.category === 'IDENTITY',
+      analysisStatus: 'FAILED',
+      extractedEntities: createEmptyEntities(),
+      extractedCaseFacts: [],
+      confidence: 0,
+      relevantParameters: [],
+      contradictions: [],
+      summary: `AI analysis failed: ${errMsg}`,
+      analysisResponseText: errMsg,
+      readinessContribution: 0,
+      extractionEngine,
+      pageCount,
+      errorReason: errMsg,
+      analyzedAt: new Date().toISOString()
+    };
+    const json = JSON.stringify(failedResult);
+    const updatedDoc = await db.updateDocumentAnalysis(documentRecord.id, documentRecord.client_id, json, 'FAILED', failedResult.summary);
+    return { ok: false, statusCode: 502, error: errMsg, analysis: failedResult, analysisJson: json, alreadyAnalyzed: false, document: updatedDoc };
   }
 
-  return { analysis: result.analysis, analysisJson, updatedCaseState: result.updatedCaseState, alreadyAnalyzed: false };
+  // 4. Normalize structured Groq response (no fake defaults, no invented IDs).
+  const raw = groqOutcome.data || {};
+  const category = normalizeCategory(raw.documentCategory || documentRecord.category);
+  const docType = String(raw.documentType || documentRecord.document_type || 'Document').trim();
+  const isIdentity = category === 'IDENTITY';
+  const isPersonal = category === 'PERSONAL';
+  const isRelevant = isPersonal ? Boolean(raw.isCaseRelevant === true) : (raw.isCaseRelevant !== false);
+
+  const rawEntities = raw.extractedEntities && typeof raw.extractedEntities === 'object' ? raw.extractedEntities : {};
+  const strArr = (v: any): string[] => Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean) : [];
+  const extractedEntities: DocumentExtractedEntities = {
+    parties: strArr(rawEntities.parties),
+    personNames: strArr(rawEntities.personNames),
+    importantDates: strArr(rawEntities.importantDates),
+    firOrCaseNumbers: strArr(rawEntities.firOrCaseNumbers),
+    jurisdiction: typeof rawEntities.jurisdiction === 'string' ? rawEntities.jurisdiction.trim() : '',
+    courtOrPoliceStation: typeof rawEntities.courtOrPoliceStation === 'string' ? rawEntities.courtOrPoliceStation.trim() : '',
+    legalSections: strArr(rawEntities.legalSections),
+    clauses: strArr(rawEntities.clauses),
+    obligations: strArr(rawEntities.obligations),
+    deadlines: strArr(rawEntities.deadlines),
+    monetaryAmounts: strArr(rawEntities.monetaryAmounts),
+    importantEvents: strArr(rawEntities.importantEvents),
+    potentialRisks: strArr(rawEntities.potentialRisks),
+    missingInformation: strArr(rawEntities.missingInformation)
+  };
+
+  const relevanceScore = typeof raw.relevanceScore === 'number' && Number.isFinite(raw.relevanceScore)
+    ? Math.max(0, Math.min(100, Math.round(raw.relevanceScore)))
+    : null;
+
+  const privacyWarnings = strArr(raw.privacyWarnings);
+  if (isIdentity && !privacyWarnings.length) {
+    privacyWarnings.push('Contains sensitive personal identification information. Share only with verified counsel when required.');
+  }
+
+  const rawId = raw.identificationDetails && typeof raw.identificationDetails === 'object' ? raw.identificationDetails : undefined;
+  const rawBg = raw.backgroundDetails && typeof raw.backgroundDetails === 'object' ? raw.backgroundDetails : undefined;
+  const suggestedQuestions = strArr(raw.suggestedQuestions);
+
+  const analysis: DocumentAnalysisResult = {
+    documentId: documentRecord.id,
+    filename: documentRecord.name,
+    fileSize: documentRecord.size,
+    fileType: documentRecord.type || fileData.mimeType,
+    documentCategory: category,
+    documentType: docType,
+    documentTitle: typeof raw.documentTitle === 'string' && raw.documentTitle.trim() ? raw.documentTitle.trim() : documentRecord.name,
+    isRelevant,
+    relevanceScore,
+    relevanceRationale: typeof raw.relevanceRationale === 'string' ? raw.relevanceRationale.trim() : undefined,
+    unrelatedReason: typeof raw.unrelatedReason === 'string' && raw.unrelatedReason.trim() ? raw.unrelatedReason.trim() : undefined,
+    privacyNoticeRequired: Boolean(raw.privacyNoticeRequired || isIdentity),
+    privacyWarnings,
+    maskedIdentifier: typeof raw.maskedIdentifier === 'string' && raw.maskedIdentifier.trim() ? raw.maskedIdentifier.trim() : undefined,
+    analysisStatus: 'ANALYZED',
+    extractedEntities,
+    extractedCaseFacts: isIdentity ? [] : strArr(raw.extractedCaseFacts),
+    keyObservations: strArr(raw.keyObservations),
+    potentialRelevance: typeof raw.potentialRelevance === 'string' ? raw.potentialRelevance.trim() : undefined,
+    identificationDetails: rawId ? {
+      holderName: rawId.holderName || null,
+      idType: rawId.idType || null,
+      maskedIdNumber: rawId.maskedIdNumber || raw.maskedIdentifier || null,
+      dateOfBirth: rawId.dateOfBirth || null,
+      issueDate: rawId.issueDate || null,
+      expiryDate: rawId.expiryDate || null,
+      issuingAuthority: rawId.issuingAuthority || null
+    } : undefined,
+    backgroundDetails: rawBg ? {
+      personName: rawBg.personName || null,
+      education: strArr(rawBg.education),
+      experience: strArr(rawBg.experience),
+      skills: strArr(rawBg.skills),
+      contactSummary: rawBg.contactSummary || null,
+      highlights: strArr(rawBg.highlights)
+    } : undefined,
+    suggestedQuestions: suggestedQuestions.length ? suggestedQuestions.slice(0, 6) : buildDefaultQuestions(category, docType),
+    confidence: typeof raw.confidence === 'number' && Number.isFinite(raw.confidence) ? Math.max(0, Math.min(1, raw.confidence)) : 0,
+    relevantParameters: [],
+    contradictions: [],
+    summary: typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : `Analyzed ${docType} (${pageCount} page${pageCount === 1 ? '' : 's'}).`,
+    analysisResponseText: typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : `Analysis completed for ${documentRecord.name}.`,
+    readinessContribution: 0,
+    modelUsed: groqOutcome.model,
+    extractionEngine,
+    pageCount,
+    analyzedAt: new Date().toISOString()
+  };
+
+  if (extractedEntities.firOrCaseNumbers.length) analysis.relevantParameters.push('Case/FIR Reference');
+  if (extractedEntities.legalSections.length) analysis.relevantParameters.push('Legal Provisions');
+  if (extractedEntities.deadlines.length) analysis.relevantParameters.push('Deadlines');
+  if (extractedEntities.obligations.length) analysis.relevantParameters.push('Obligations');
+
+  // Optionally update linked case readiness only for verified relevant legal documents.
+  let updatedCaseState: CaseState | undefined;
+  if (caseRecord && isRelevant && !isIdentity && !isPersonal) {
+    const cs = stateFromRecord(caseRecord);
+    const prev = cs.readinessScore;
+    cs.facts.documents = {
+      value: (cs.facts.documents?.value || 0) + 1,
+      source: 'document',
+      confidence: 0.9,
+      completeness: 1.0,
+      sourcesList: ['document']
+    };
+    const uncapped = calculateRawUncappedScore(cs.facts, cs.documents.length + 1);
+    const targetScore = Math.min(100, Math.min(prev + MAX_DOCUMENT_INCREASE, uncapped.rawScore));
+    analysis.readinessContribution = Math.max(0, targetScore - prev);
+    if (targetScore !== prev) {
+      cs.readinessScore = targetScore;
+      cs.readinessStage = uncapped.stage;
+      cs.scoreHistory.push({
+        timestamp: new Date().toISOString(),
+        previousScore: prev,
+        newScore: targetScore,
+        changedParameters: analysis.relevantParameters,
+        reason: `Verified analysis of ${documentRecord.name} (${prev}% -> ${targetScore}%)`
+      });
+    }
+    saveOrUpdateVaultDoc(cs, {
+      id: documentRecord.id,
+      name: documentRecord.name,
+      size: documentRecord.size,
+      type: documentRecord.type,
+      category,
+      documentType: docType,
+      summary: analysis.summary,
+      uploadDate: documentRecord.upload_date,
+      analysis
+    });
+    await persistCaseState(caseRecord, cs);
+    updatedCaseState = cs;
+  }
+
+  const analysisJson = JSON.stringify(analysis);
+  const updatedDoc = await db.updateDocumentAnalysis(
+    documentRecord.id,
+    documentRecord.client_id,
+    analysisJson,
+    'ANALYZED',
+    analysis.summary,
+    { category, document_type: docType }
+  );
+
+  return {
+    ok: true,
+    statusCode: 200,
+    analysis,
+    analysisJson,
+    updatedCaseState,
+    alreadyAnalyzed: false,
+    document: updatedDoc
+  };
 }
 
-function parseStoredAnalysis(json: string | null | undefined): DocumentAnalysisResult {
+export function parseStoredAnalysis(json: string | null | undefined): DocumentAnalysisResult {
   if (json) {
     try {
-      return JSON.parse(json) as DocumentAnalysisResult;
+      return typeof json === 'string' ? (JSON.parse(json) as DocumentAnalysisResult) : (json as any);
     } catch (err) {
       logger.warn('Stored document analysis JSON is unreadable, returning empty result.', err);
     }
@@ -665,12 +989,12 @@ function parseStoredAnalysis(json: string | null | undefined): DocumentAnalysisR
     filename: 'Unknown',
     fileSize: '',
     fileType: 'file',
-    documentCategory: 'CASE_DOCUMENT',
-    documentType: 'Legal Document',
-    isRelevant: true,
-    relevanceScore: 0,
+    documentCategory: 'PERSONAL',
+    documentType: 'Document',
+    isRelevant: false,
+    relevanceScore: null,
     privacyNoticeRequired: false,
-    analysisStatus: 'REVIEW REQUIRED',
+    analysisStatus: 'STORED',
     extractedEntities: createEmptyEntities(),
     extractedCaseFacts: [],
     confidence: 0,

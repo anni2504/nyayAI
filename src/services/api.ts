@@ -469,33 +469,160 @@ export async function updateClientCaseTitle(caseId: string, title: string): Prom
   });
 }
 
-// ---- Documents (persistence only, no AI analysis in Phase 1) ----
+// ---- Documents (Vault: real file upload, search/filter, Groq intelligence, contextual Q&A) ----
 export interface DocumentRecord {
   id: string;
   client_id?: string;
   case_id: string | null;
   name: string;
   size: string;
+  size_bytes?: number | null;
   type: string;
   category: string;
   document_type: string;
   summary: string;
   upload_date: string;
   analysis_status: string;
+  extraction_status?: string;
+  extraction_engine?: string | null;
+  has_file?: boolean;
+  has_extracted_text?: boolean;
+  text_length?: number;
+  page_count?: number;
   created_at: string;
   updated_at: string;
   analysis?: any;
 }
 
+export interface DocumentCounts {
+  ALL: number;
+  IDENTITY: number;
+  CASE_DOCUMENT: number;
+  SUPPORTING_EVIDENCE: number;
+  PERSONAL: number;
+  [key: string]: number;
+}
+
 export interface DocumentsResponse {
   success: boolean;
   documents: DocumentRecord[];
+  total?: number;
+  filteredCount?: number;
+  counts?: DocumentCounts;
 }
 
-export async function fetchClientDocuments(): Promise<DocumentsResponse> {
-  return authedRequest<DocumentsResponse>(`${API_BASE_URL}/documents`, {
+export interface DocumentFilterParams {
+  category?: string;
+  search?: string;
+  status?: string;
+  fileType?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
+export async function fetchClientDocuments(params?: DocumentFilterParams): Promise<DocumentsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.category && params.category !== 'ALL') qs.set('category', params.category);
+  if (params?.search?.trim()) qs.set('search', params.search.trim());
+  if (params?.status && params.status !== 'ALL') qs.set('status', params.status);
+  if (params?.fileType && params.fileType !== 'all') qs.set('fileType', params.fileType);
+  if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+  if (params?.dateTo) qs.set('dateTo', params.dateTo);
+  const query = qs.toString();
+  return authedRequest<DocumentsResponse>(`${API_BASE_URL}/documents${query ? `?${query}` : ''}`, {
     method: 'GET',
     headers: getAuthHeaders()
+  });
+}
+
+/** Upload an actual file via multipart FormData with real XHR progress reporting. */
+export function uploadClientDocumentFile(
+  file: File,
+  options?: { category?: string; caseId?: string },
+  onProgress?: (percent: number) => void
+): Promise<{ success: boolean; document: DocumentRecord; message?: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE_URL}/documents`, true);
+
+    const token = getStoredToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      let data: any = null;
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        data = null;
+      }
+      if (xhr.status === 401) {
+        handleUnauthorized();
+        return reject(new Error('Session expired. Please sign in again.'));
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.success) {
+        if (onProgress) onProgress(100);
+        return resolve(data);
+      }
+      return reject(new Error(data?.message || data?.error || `Upload failed (${xhr.status})`));
+    };
+
+    xhr.onerror = () => reject(new Error('Network error during upload. Please check your connection and try again.'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out. Please try again.'));
+    xhr.timeout = 60000;
+
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.category && options.category !== 'AUTO') {
+      formData.append('category', options.category);
+    }
+    if (options?.caseId) {
+      formData.append('caseId', options.caseId);
+    }
+
+    xhr.send(formData);
+  });
+}
+
+/** Authenticated blob fetch for secure PDF/image preview & download (never leaks tokens in URLs). */
+export async function fetchClientDocumentBlob(docId: string, download = false): Promise<{ blob: Blob; contentType: string }> {
+  const res = await fetch(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/file${download ? '?download=1' : ''}`,
+    { method: 'GET', headers: getAuthHeaders() }
+  );
+  if (res.status === 401) {
+    handleUnauthorized();
+    throw new Error('Session expired. Please sign in again.');
+  }
+  if (!res.ok) {
+    let msg = `Unable to load file (${res.status})`;
+    try {
+      const errData = await res.json();
+      msg = errData.message || errData.error || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  return { blob, contentType: res.headers.get('content-type') || blob.type || 'application/octet-stream' };
+}
+
+export async function updateClientDocumentApi(
+  docId: string,
+  updates: { name?: string; category?: string; caseId?: string | null }
+): Promise<{ success: boolean; document: DocumentRecord }> {
+  return authedRequest<{ success: boolean; document: DocumentRecord }>(`${API_BASE_URL}/documents/${encodeURIComponent(docId)}`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(updates)
   });
 }
 
@@ -528,6 +655,9 @@ export interface AnalyzeDocumentResponse {
   analysisStatus: string;
   caseId: string | null;
   alreadyAnalyzed: boolean;
+  document?: DocumentRecord;
+  error?: string;
+  message?: string;
 }
 
 export async function analyzeClientDocument(docId: string, options?: { force?: boolean }): Promise<AnalyzeDocumentResponse> {
@@ -536,6 +666,49 @@ export async function analyzeClientDocument(docId: string, options?: { force?: b
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ force: options?.force === true })
   });
+}
+
+export interface DocumentChatMessage {
+  id: string;
+  docId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: string[];
+  createdAt: string;
+}
+
+export async function fetchDocumentMessagesApi(docId: string): Promise<{ success: boolean; messages: DocumentChatMessage[] }> {
+  return authedRequest<{ success: boolean; messages: DocumentChatMessage[] }>(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/messages`,
+    { method: 'GET', headers: getAuthHeaders() }
+  );
+}
+
+export async function askDocumentQuestionApi(
+  docId: string,
+  question: string
+): Promise<{
+  success: boolean;
+  answer: string;
+  citations: string[];
+  model: string;
+  messages: DocumentChatMessage[];
+}> {
+  return authedRequest(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/ask`,
+    {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ question })
+    }
+  );
+}
+
+export async function clearDocumentMessagesApi(docId: string): Promise<{ success: boolean; message: string }> {
+  return authedRequest(
+    `${API_BASE_URL}/documents/${encodeURIComponent(docId)}/messages`,
+    { method: 'DELETE', headers: getAuthHeaders() }
+  );
 }
 
 // ---- Saved Advocates ----

@@ -38,6 +38,7 @@ export interface DocumentRecord {
   case_id: string | null;
   name: string;
   size: string;
+  size_bytes?: number;
   type: string;
   category: string;
   document_type: string;
@@ -45,8 +46,22 @@ export interface DocumentRecord {
   upload_date: string;
   analysis_status: string;
   analysis?: string | null; // JSON-serialized DocumentAnalysisResult
+  storage_key?: string | null;
+  extracted_text?: string | null;
+  extraction_engine?: string | null;
+  extraction_status?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface DocumentMessageRecord {
+  id: string;
+  doc_id: string;
+  client_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations?: string | null; // JSON string[]
+  created_at: string;
 }
 
 export interface CaseMessageRecord {
@@ -261,8 +276,32 @@ export interface DatabaseStore {
   createDocument(record: DocumentRecord): Promise<DocumentRecord>;
   getDocumentsForClient(clientId: string): Promise<DocumentRecord[]>;
   findDocumentByIdAndClient(docId: string, clientId: string): Promise<DocumentRecord | undefined>;
+  updateDocument(
+    docId: string,
+    clientId: string,
+    updates: Partial<Pick<DocumentRecord, 'name' | 'category' | 'document_type' | 'case_id' | 'summary' | 'analysis_status'>>
+  ): Promise<DocumentRecord | undefined>;
+  updateDocumentExtraction(
+    docId: string,
+    clientId: string,
+    extractedText: string,
+    extractionEngine: string,
+    extractionStatus: string
+  ): Promise<DocumentRecord | undefined>;
   deleteDocument(docId: string, clientId: string): Promise<boolean>;
-  updateDocumentAnalysis(docId: string, clientId: string, analysis: DocumentRecord['analysis'], analysisStatus: string, summary: string): Promise<DocumentRecord | undefined>;
+  updateDocumentAnalysis(
+    docId: string,
+    clientId: string,
+    analysis: DocumentRecord['analysis'],
+    analysisStatus: string,
+    summary: string,
+    extra?: { category?: string; document_type?: string }
+  ): Promise<DocumentRecord | undefined>;
+  saveDocumentFile(docId: string, mimeType: string, content: Buffer): Promise<void>;
+  getDocumentFile(docId: string, clientId: string): Promise<{ mimeType: string; content: Buffer } | undefined>;
+  getDocumentMessages(docId: string, clientId: string): Promise<DocumentMessageRecord[]>;
+  addDocumentMessage(record: DocumentMessageRecord): Promise<DocumentMessageRecord>;
+  clearDocumentMessages(docId: string, clientId: string): Promise<void>;
 
   // SAVED ADVOCATE OPERATIONS
   createSavedAdvocate(record: SavedAdvocateRecord): Promise<SavedAdvocateRecord>;
